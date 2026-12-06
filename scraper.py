@@ -2,9 +2,9 @@
 """
 Instagram Public Profile Analyzer
 ---------------------------------
-Sirf PUBLIC data collect karta hai: bio, public business contact fields,
+Collects only PUBLIC data: bio text, public business contact fields,
 link-in-bio page par likhe hue public contacts, aur basic stats.
-Private / hidden email ya phone nahi nikalta (aur nikal bhi nahi sakta).
+It does not find hidden/private emails or phone numbers (and cannot).
 
 Usage examples:
   python3 scraper.py user1 user2 --confirm-authorized
@@ -40,7 +40,7 @@ log = logging.getLogger("insta-tool")
 
 # ---------------------------------------------------------------- helpers
 def load_dotenv(path=".env"):
-    """Chota sa .env loader (extra library ki zaroorat nahi)."""
+    """Small .env loader (no extra dependency needed)."""
     if not os.path.isfile(path):
         return
     with open(path, encoding="utf-8") as f:
@@ -275,7 +275,7 @@ def print_summary(rows):
 def parse_args():
     ap = argparse.ArgumentParser(description="Instagram public profile analyzer")
     ap.add_argument("usernames", nargs="*", help="usernames, @names ya profile URLs")
-    ap.add_argument("-f", "--file", help="text file jisme har line par ek username ho")
+    ap.add_argument("-f", "--file", help="text file with one username per line")
     ap.add_argument("-o", "--out", default="instagram_report", help="output file ka naam (bina extension)")
     ap.add_argument("--format", choices=["csv", "json", "both"], default="csv")
     ap.add_argument("--crawl-links", action="store_true", help="link-in-bio page se public contact dhoondo")
@@ -283,7 +283,7 @@ def parse_args():
     ap.add_argument("--delay", type=float, default=2.0, help="link crawl ke beech delay (seconds)")
     ap.add_argument("--token", help="Apify token (warna APIFY_TOKEN env/.env use hoga)")
     ap.add_argument("--confirm-authorized", action="store_true",
-                    help="confirm karo ke aap apne ya ijazat wale accounts analyze kar rahe hain")
+                    help="confirm you own or have explicit permission to analyze these accounts")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap.parse_args()
 
@@ -353,5 +353,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
