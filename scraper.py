@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 Instagram Public Profile Analyzer
 ---------------------------------
@@ -21,6 +21,7 @@ import re
 import socket
 import sys
 import time
+import requests
 from datetime import datetime
 from urllib import robotparser
 from urllib.parse import urljoin, urlparse
@@ -296,13 +297,12 @@ def main():
     )
 
     if not args.confirm_authorized:
-        sys.exit("Ruk jayein: --confirm-authorized lagayein. Sirf apne ya ijazat wale "
-                 "(authorized) accounts analyze karein.")
+        sys.exit("Missing --confirm-authorized. Only analyze accounts you own or have explicit permission to analyze.")
 
     load_dotenv()
     token = args.token or os.getenv("APIFY_TOKEN")
     if not token:
-        sys.exit("APIFY_TOKEN set nahi hai. export APIFY_TOKEN=... ya .env file use karein.")
+        sys.exit("APIFY_TOKEN is not set. Use export APIFY_TOKEN=... or a .env file.")
 
     raw = list(args.usernames)
     if args.file:
@@ -318,13 +318,12 @@ def main():
             seen.add(n)
             names.append(n)
     if not names:
-        sys.exit("Koi valid username nahi mila.")
+        sys.exit("No valid usernames found.")
     if len(names) > args.max_profiles:
-        log.warning("%d profiles me se sirf pehle %d chalenge (--max-profiles)",
+        log.warning("%d profiles provided; processing only the first %d (--max-profiles)",
                     len(names), args.max_profiles)
         names = names[: args.max_profiles]
 
-    import requests
     session = requests.Session()
     session.headers["User-Agent"] = USER_AGENT
 
@@ -335,11 +334,11 @@ def main():
     for item in items:
         row = analyze(item, args.crawl_links, session, args.delay)
         if row["private"]:
-            log.info("@%s private hai, sirf basic info rakhi.", row["username"])
+            log.info("@%s is private; keeping only basic public info.", row["username"])
         rows.append(row)
 
     if not rows:
-        sys.exit("Koi result nahi aaya.")
+        sys.exit("No results returned.")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     base = f"{args.out}_{stamp}"
@@ -354,3 +353,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
