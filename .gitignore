@@ -1,0 +1,6 @@
+﻿__pycache__/
+*.pyc
+.env
+*.log
+instagram_report_*.csv
+instagram_report_*.json

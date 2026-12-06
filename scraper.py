@@ -1,10 +1,10 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 Instagram Public Profile Analyzer
 ---------------------------------
-Sirf PUBLIC data collect karta hai: bio, public business contact fields,
+Collects only PUBLIC data: bio text, public business contact fields,
 link-in-bio page par likhe hue public contacts, aur basic stats.
-Private / hidden email ya phone nahi nikalta (aur nikal bhi nahi sakta).
+It does not find hidden/private emails or phone numbers (and cannot).
 
 Usage examples:
   python3 scraper.py user1 user2 --confirm-authorized
@@ -21,6 +21,7 @@ import re
 import socket
 import sys
 import time
+import requests
 from datetime import datetime
 from urllib import robotparser
 from urllib.parse import urljoin, urlparse
@@ -39,7 +40,7 @@ log = logging.getLogger("insta-tool")
 
 # ---------------------------------------------------------------- helpers
 def load_dotenv(path=".env"):
-    """Chota sa .env loader (extra library ki zaroorat nahi)."""
+    """Small .env loader (no extra dependency needed)."""
     if not os.path.isfile(path):
         return
     with open(path, encoding="utf-8") as f:
@@ -52,7 +53,7 @@ def load_dotenv(path=".env"):
 
 
 def normalize_username(raw):
-    """@name, URL ya plain name ko clean username bana deta hai."""
+    """Normalize @name, profile URL, or plain username to a clean username."""
     raw = raw.strip()
     if not raw:
         return None
@@ -273,16 +274,16 @@ def print_summary(rows):
 # ------------------------------------------------------------------- main
 def parse_args():
     ap = argparse.ArgumentParser(description="Instagram public profile analyzer")
-    ap.add_argument("usernames", nargs="*", help="usernames, @names ya profile URLs")
-    ap.add_argument("-f", "--file", help="text file jisme har line par ek username ho")
-    ap.add_argument("-o", "--out", default="instagram_report", help="output file ka naam (bina extension)")
+    ap.add_argument("usernames", nargs="*", help="usernames, @names, or profile URLs")
+    ap.add_argument("-f", "--file", help="text file with one username per line")
+    ap.add_argument("-o", "--out", default="instagram_report", help="output file name prefix (without extension)")
     ap.add_argument("--format", choices=["csv", "json", "both"], default="csv")
-    ap.add_argument("--crawl-links", action="store_true", help="link-in-bio page se public contact dhoondo")
-    ap.add_argument("--max-profiles", type=int, default=25, help="ek run me max profiles (default 25)")
-    ap.add_argument("--delay", type=float, default=2.0, help="link crawl ke beech delay (seconds)")
-    ap.add_argument("--token", help="Apify token (warna APIFY_TOKEN env/.env use hoga)")
+    ap.add_argument("--crawl-links", action="store_true", help="check the link-in-bio page for public contact info")
+    ap.add_argument("--max-profiles", type=int, default=25, help="max profiles per run (default 25)")
+    ap.add_argument("--delay", type=float, default=2.0, help="delay between link crawls (seconds)")
+    ap.add_argument("--token", help="Apify token (otherwise APIFY_TOKEN env/.env is used)")
     ap.add_argument("--confirm-authorized", action="store_true",
-                    help="confirm karo ke aap apne ya ijazat wale accounts analyze kar rahe hain")
+                    help="confirm you own or have explicit permission to analyze these accounts")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap.parse_args()
 
@@ -296,13 +297,12 @@ def main():
     )
 
     if not args.confirm_authorized:
-        sys.exit("Ruk jayein: --confirm-authorized lagayein. Sirf apne ya ijazat wale "
-                 "(authorized) accounts analyze karein.")
+        sys.exit("Missing --confirm-authorized. Only analyze accounts you own or have explicit permission to analyze.")
 
     load_dotenv()
     token = args.token or os.getenv("APIFY_TOKEN")
     if not token:
-        sys.exit("APIFY_TOKEN set nahi hai. export APIFY_TOKEN=... ya .env file use karein.")
+        sys.exit("APIFY_TOKEN is not set. Use export APIFY_TOKEN=... or a .env file.")
 
     raw = list(args.usernames)
     if args.file:
@@ -318,13 +318,12 @@ def main():
             seen.add(n)
             names.append(n)
     if not names:
-        sys.exit("Koi valid username nahi mila.")
+        sys.exit("No valid usernames found.")
     if len(names) > args.max_profiles:
-        log.warning("%d profiles me se sirf pehle %d chalenge (--max-profiles)",
+        log.warning("%d profiles provided; processing only the first %d (--max-profiles)",
                     len(names), args.max_profiles)
         names = names[: args.max_profiles]
 
-    import requests
     session = requests.Session()
     session.headers["User-Agent"] = USER_AGENT
 
@@ -335,11 +334,11 @@ def main():
     for item in items:
         row = analyze(item, args.crawl_links, session, args.delay)
         if row["private"]:
-            log.info("@%s private hai, sirf basic info rakhi.", row["username"])
+            log.info("@%s is private; keeping only basic public info.", row["username"])
         rows.append(row)
 
     if not rows:
-        sys.exit("Koi result nahi aaya.")
+        sys.exit("No results returned.")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     base = f"{args.out}_{stamp}"
@@ -354,3 +353,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
