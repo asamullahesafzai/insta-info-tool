@@ -53,7 +53,7 @@ def load_dotenv(path=".env"):
 
 
 def normalize_username(raw):
-    """@name, URL ya plain name ko clean username bana deta hai."""
+    """Normalize @name, profile URL, or plain username to a clean username."""
     raw = raw.strip()
     if not raw:
         return None
@@ -274,7 +274,7 @@ def print_summary(rows):
 # ------------------------------------------------------------------- main
 def parse_args():
     ap = argparse.ArgumentParser(description="Instagram public profile analyzer")
-    ap.add_argument("usernames", nargs="*", help="usernames, @names ya profile URLs")
+    ap.add_argument("usernames", nargs="*", help="usernames, @names, or profile URLs")
     ap.add_argument("-f", "--file", help="text file with one username per line")
     ap.add_argument("-o", "--out", default="instagram_report", help="output file ka naam (bina extension)")
     ap.add_argument("--format", choices=["csv", "json", "both"], default="csv")
@@ -353,6 +353,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
