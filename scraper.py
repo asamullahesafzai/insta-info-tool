@@ -25,6 +25,8 @@ from datetime import datetime
 from urllib import robotparser
 from urllib.parse import urljoin, urlparse
 
+import requests
+
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 PHONE_RE = re.compile(r"\+?\d[\d\s().-]{7,}\d")
 USERNAME_RE = re.compile(r"^[a-z0-9._]{1,30}$")
@@ -33,6 +35,7 @@ MENTION_RE = re.compile(r"@([A-Za-z0-9._]+)")
 JUNK_EMAIL_SUFFIX = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
 USER_AGENT = "Mozilla/5.0 (compatible; PublicProfileAnalyzer/1.0)"
 MAX_PAGE_BYTES = 500_000
+CHUNK_SIZE = 8192
 
 log = logging.getLogger("insta-tool")
 
@@ -42,13 +45,16 @@ def load_dotenv(path=".env"):
     """Chota sa .env loader (extra library ki zaroorat nahi)."""
     if not os.path.isfile(path):
         return
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+    except OSError as exc:
+        log.warning(".env read fail (%s): %s", path, exc)
 
 
 def normalize_username(raw):
@@ -105,8 +111,15 @@ def is_public_host(hostname):
     """SSRF se bachne ke liye: localhost / private IP wali sites block."""
     try:
         for info in socket.getaddrinfo(hostname, None):
-            ip = ipaddress.ip_address(info[4][0])
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_reserved
+                or ip.is_multicast
+                or ip.is_unspecified
+            ):
                 return False
         return True
     except (socket.gaierror, ValueError):
@@ -114,33 +127,76 @@ def is_public_host(hostname):
 
 
 def allowed_by_robots(session, url):
+    """robots.txt check; network errors par permissive default (True)."""
     p = urlparse(url)
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return False
+
+    resp = None
     try:
-        r = session.get(f"{p.scheme}://{p.netloc}/robots.txt", timeout=8)
-        if r.status_code != 200:
+        resp = session.get(f"{p.scheme}://{p.netloc}/robots.txt", timeout=8)
+        if resp.status_code != 200:
             return True
         rp = robotparser.RobotFileParser()
-        rp.parse(r.text.splitlines())
+        rp.parse(resp.text.splitlines())
         return rp.can_fetch(USER_AGENT, url)
-    except Exception:
+    except (requests.RequestException, OSError) as exc:
+        log.warning("robots.txt fetch fail (%s): %s", url, exc)
         return True
+    finally:
+        if resp is not None:
+            resp.close()
 
 
 def safe_get(session, url, max_redirects=3):
+    """SSRF-safe fetch: manual redirect checks, size cap, clean socket cleanup.
+
+    Returns the page body as bytes, ya None agar URL block ho ya fetch fail ho.
+    """
     for _ in range(max_redirects + 1):
         p = urlparse(url)
         if p.scheme not in ("http", "https") or not p.hostname:
+            log.warning("Blocked unsupported URL: %s", url)
             return None
         if not is_public_host(p.hostname):
             log.warning("Blocked non-public host: %s", p.hostname)
             return None
-        r = session.get(url, timeout=10, allow_redirects=False, stream=True)
-        if r.is_redirect and r.headers.get("Location"):
-            url = urljoin(url, r.headers["Location"])
+
+        try:
+            resp = session.get(url, timeout=10, allow_redirects=False, stream=True)
+        except (requests.RequestException, OSError) as exc:
+            log.warning("Request failed (%s): %s", url, exc)
+            return None
+
+        if resp.is_redirect and resp.headers.get("Location"):
+            url = urljoin(url, resp.headers["Location"])
+            resp.close()
             continue
-        content = r.raw.read(MAX_PAGE_BYTES, decode_content=True)
-        r.close()
-        return r, content
+
+        try:
+            length = resp.headers.get("Content-Length", "")
+            if length.isdigit() and int(length) > MAX_PAGE_BYTES:
+                log.warning("Response too large (%s bytes): %s", length, url)
+                return None
+
+            chunks = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=CHUNK_SIZE):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_PAGE_BYTES:
+                    log.warning("Response exceeded %d bytes: %s", MAX_PAGE_BYTES, url)
+                    return None
+                chunks.append(chunk)
+            return b"".join(chunks)
+        except (requests.RequestException, OSError) as exc:
+            log.warning("Stream read failed (%s): %s", url, exc)
+            return None
+        finally:
+            resp.close()
+
+    log.warning("Too many redirects, gave up: %s", url)
     return None
 
 
@@ -148,14 +204,20 @@ def crawl_link(session, url):
     """Link-in-bio page se public email/phone nikalta hai."""
     from bs4 import BeautifulSoup
 
-    if not allowed_by_robots(session, url):
-        log.info("robots.txt ne mana kiya: %s", url)
+    try:
+        if not allowed_by_robots(session, url):
+            log.info("robots.txt ne mana kiya: %s", url)
+            return [], []
+
+        content = safe_get(session, url)
+        if not content:
+            return [], []
+
+        soup = BeautifulSoup(content, "html.parser")
+    except (requests.RequestException, OSError) as exc:
+        log.warning("Link crawl fail (%s): %s", url, exc)
         return [], []
-    res = safe_get(session, url)
-    if not res:
-        return [], []
-    resp, content = res
-    soup = BeautifulSoup(content, "html.parser")
+
     emails, phones = [], []
     for a in soup.find_all("a", href=True):
         href = a["href"]
@@ -177,7 +239,14 @@ def fetch_profiles(usernames, token, retries=3):
             run = client.actor("apify/instagram-profile-scraper").call(
                 run_input={"usernames": usernames}
             )
-            return list(client.dataset(run["defaultDatasetId"]).iterate_items())
+            # apify-client <2 returns a dict; >=2 returns a model object.
+            if isinstance(run, dict):
+                dataset_id = run.get("defaultDatasetId")
+            else:
+                dataset_id = getattr(run, "default_dataset_id", None)
+            if not dataset_id:
+                raise RuntimeError("Apify run me defaultDatasetId nahi mila")
+            return list(client.dataset(dataset_id).iterate_items())
         except Exception as exc:
             wait = 5 * attempt
             log.warning("Attempt %d/%d fail: %s (retry %ds)", attempt, retries, exc, wait)
@@ -246,15 +315,39 @@ def analyze(item, crawl, session, delay):
 
 # ----------------------------------------------------------------- output
 def save_csv(rows, path):
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=rows[0].keys())
-        w.writeheader()
-        w.writerows(rows)
+    if not rows:
+        log.warning("CSV skip: koi row nahi (%s)", path)
+        return False
+
+    fieldnames = []
+    for row in rows:
+        for key in row:
+            if key not in fieldnames:
+                fieldnames.append(key)
+
+    try:
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames, restval="")
+            w.writeheader()
+            w.writerows(rows)
+        return True
+    except (OSError, ValueError) as exc:
+        log.error("CSV write fail (%s): %s", path, exc)
+        return False
 
 
 def save_json(rows, path):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(rows, f, ensure_ascii=False, indent=2)
+    if not rows:
+        log.warning("JSON skip: koi row nahi (%s)", path)
+        return False
+
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(rows, f, ensure_ascii=False, indent=2)
+        return True
+    except (OSError, ValueError) as exc:
+        log.error("JSON write fail (%s): %s", path, exc)
+        return False
 
 
 def print_summary(rows):
@@ -280,7 +373,9 @@ def parse_args():
     ap.add_argument("--crawl-links", action="store_true", help="link-in-bio page se public contact dhoondo")
     ap.add_argument("--max-profiles", type=int, default=25, help="ek run me max profiles (default 25)")
     ap.add_argument("--delay", type=float, default=2.0, help="link crawl ke beech delay (seconds)")
-    ap.add_argument("--token", help="Apify token (warna APIFY_TOKEN env/.env use hoga)")
+    ap.add_argument("--token",
+                    help="Apify token. NOT recommended: process list/shell history me "
+                         "visible ho sakta hai. APIFY_TOKEN env ya .env prefer karein.")
     ap.add_argument("--confirm-authorized", action="store_true",
                     help="confirm karo ke aap apne ya ijazat wale accounts analyze kar rahe hain")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -289,10 +384,17 @@ def parse_args():
 
 def main():
     args = parse_args()
+
+    handlers = [logging.StreamHandler()]
+    try:
+        handlers.insert(0, logging.FileHandler("scraper.log", encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"Warning: scraper.log open nahi ho saka: {exc}", file=sys.stderr)
+
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
-        handlers=[logging.FileHandler("scraper.log", encoding="utf-8"), logging.StreamHandler()],
+        handlers=handlers,
     )
 
     if not args.confirm_authorized:
@@ -300,14 +402,23 @@ def main():
                  "(authorized) accounts analyze karein.")
 
     load_dotenv()
-    token = args.token or os.getenv("APIFY_TOKEN")
+
+    # Credential priority: environment/.env pehle, --token sirf fallback.
+    token = os.getenv("APIFY_TOKEN")
+    if not token and args.token:
+        token = args.token
+        log.warning("--token CLI par visible ho sakta hai; APIFY_TOKEN env/.env prefer karein.")
     if not token:
         sys.exit("APIFY_TOKEN set nahi hai. export APIFY_TOKEN=... ya .env file use karein.")
 
     raw = list(args.usernames)
     if args.file:
-        with open(args.file, encoding="utf-8") as f:
-            raw += [line for line in f if line.strip() and not line.startswith("#")]
+        try:
+            with open(args.file, encoding="utf-8") as f:
+                raw += [line for line in f
+                        if line.strip() and not line.startswith("#")]
+        except (OSError, ValueError) as exc:
+            log.error("File read fail (%s): %s", args.file, exc)
 
     names, seen = [], set()
     for r in raw:
@@ -324,7 +435,6 @@ def main():
                     len(names), args.max_profiles)
         names = names[: args.max_profiles]
 
-    import requests
     session = requests.Session()
     session.headers["User-Agent"] = USER_AGENT
 
@@ -344,11 +454,11 @@ def main():
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     base = f"{args.out}_{stamp}"
     if args.format in ("csv", "both"):
-        save_csv(rows, base + ".csv")
-        log.info("Saved %s.csv", base)
+        if save_csv(rows, base + ".csv"):
+            log.info("Saved %s.csv", base)
     if args.format in ("json", "both"):
-        save_json(rows, base + ".json")
-        log.info("Saved %s.json", base)
+        if save_json(rows, base + ".json"):
+            log.info("Saved %s.json", base)
     print_summary(rows)
 
 

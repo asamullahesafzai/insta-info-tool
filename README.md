@@ -46,6 +46,11 @@ Or put it in a `.env` file (already ignored by git):
 APIFY_TOKEN=your_token_here
 ```
 
+> **Prefer `APIFY_TOKEN` over `--token`.** The `--token` flag is kept for backward
+> compatibility, but command-line arguments can be visible in process lists
+> (`ps aux`, `/proc`) and shell history. If both are set, the environment
+> variable wins.
+
 ## Usage
 
 ```bash
@@ -69,7 +74,7 @@ python3 scraper.py username1 --crawl-links --format both --confirm-authorized
 | `--crawl-links` | Look for public contacts on the link-in-bio page |
 | `--max-profiles` | Max profiles per run (default 25) |
 | `--delay` | Seconds between link crawls (default 2) |
-| `--token` | Apify token (instead of environment variable) |
+| `--token` | Apify token fallback (not recommended; `APIFY_TOKEN` env/`.env` is preferred) |
 | `--confirm-authorized` | Required. Confirms you have permission |
 | `-v`, `--verbose` | Detailed logging |
 
